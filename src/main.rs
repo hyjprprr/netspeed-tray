@@ -10,6 +10,7 @@
 //!     UpdateLayeredWindow 做逐像素透明合成，文字背景完全透明；
 //!   * 写 HKCU\...\Run 实现开机自启，互斥量保证单实例。
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
@@ -150,15 +151,20 @@ unsafe fn remove_autostart() {
 // 网速采样
 // ---------------------------------------------------------------------------
 
-/// 汇总所有处于 Up 状态的网卡的收发字节数（排除回环和隧道）。
-unsafe fn sample_octets() -> (u64, u64) {
+/// MIB_IF_ROW2.InterfaceAndOperStatusFlags.FilterInterface 位。
+/// NDIS 轻量过滤器（WFP、QoS、Native WiFi 等）会生成伪网卡，其收发计数与
+/// 底层物理网卡完全相同；把它们一起汇总会重复计算流量。
+const IF_FLAG_FILTER_INTERFACE: u8 = 0x02;
+
+/// 采集所有处于 Up 状态的真实网卡的收发字节数（排除回环、隧道和 NDIS 过滤器）。
+/// 返回 (InterfaceIndex, InOctets, OutOctets)，逐网卡保存以便正确计算增量。
+unsafe fn sample_octets() -> Vec<(u32, u64, u64)> {
     const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
     const IF_TYPE_TUNNEL: u32 = 131;
     const IF_OPER_STATUS_UP: i32 = 1;
 
     let mut table: *mut MIB_IF_TABLE2 = null_mut();
-    let mut in_bytes: u64 = 0;
-    let mut out_bytes: u64 = 0;
+    let mut samples = Vec::new();
     if GetIfTable2(&mut table) == 0 && !table.is_null() {
         let count = (*table).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
@@ -166,14 +172,14 @@ unsafe fn sample_octets() -> (u64, u64) {
             if row.OperStatus == IF_OPER_STATUS_UP
                 && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
                 && row.Type != IF_TYPE_TUNNEL
+                && row.InterfaceAndOperStatusFlags._bitfield & IF_FLAG_FILTER_INTERFACE == 0
             {
-                in_bytes = in_bytes.saturating_add(row.InOctets);
-                out_bytes = out_bytes.saturating_add(row.OutOctets);
+                samples.push((row.InterfaceIndex, row.InOctets, row.OutOctets));
             }
         }
         FreeMibTable(table as *const c_void);
     }
-    (in_bytes, out_bytes)
+    samples
 }
 
 fn fmt_speed(bytes_per_sec: f64) -> String {
@@ -214,8 +220,8 @@ struct App {
     hwnd: HWND,
     font: HFONT,
     font_dpi: u32,
-    last_in: u64,
-    last_out: u64,
+    /// 上次采样：InterfaceIndex -> (InOctets, OutOctets)
+    last: HashMap<u32, (u64, u64)>,
     last_at: Instant,
     down: f64,
     up: f64,
@@ -277,8 +283,7 @@ unsafe fn run(debug: bool) {
         hwnd,
         font: null_mut(),
         font_dpi: 0,
-        last_in: 0,
-        last_out: 0,
+        last: HashMap::new(),
         last_at: Instant::now(),
         down: 0.0,
         up: 0.0,
@@ -381,13 +386,28 @@ impl App {
         let dt = now.duration_since(self.last_at).as_secs_f64().max(0.1);
         self.last_at = now;
 
-        let (in_bytes, out_bytes) = sample_octets();
+        let samples = sample_octets();
         if self.ticks > 0 {
-            self.down = in_bytes.saturating_sub(self.last_in) as f64 / dt;
-            self.up = out_bytes.saturating_sub(self.last_out) as f64 / dt;
+            let mut in_delta = 0u64;
+            let mut out_delta = 0u64;
+            for &(idx, in_bytes, out_bytes) in &samples {
+                if let Some(&(last_in, last_out)) = self.last.get(&idx) {
+                    // 新出现的网卡或计数器重置时忽略本次增量，避免虚假尖峰
+                    if in_bytes >= last_in {
+                        in_delta = in_delta.saturating_add(in_bytes - last_in);
+                    }
+                    if out_bytes >= last_out {
+                        out_delta = out_delta.saturating_add(out_bytes - last_out);
+                    }
+                }
+            }
+            self.down = in_delta as f64 / dt;
+            self.up = out_delta as f64 / dt;
         }
-        self.last_in = in_bytes;
-        self.last_out = out_bytes;
+        self.last = samples
+            .into_iter()
+            .map(|(idx, in_bytes, out_bytes)| (idx, (in_bytes, out_bytes)))
+            .collect();
         self.ticks += 1;
 
         if self.ticks % 30 == 1 {

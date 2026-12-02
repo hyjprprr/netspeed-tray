@@ -49,7 +49,7 @@ Release 配置已开启 `strip`、`lto = "fat"`、`opt-level = "z"`、`codegen-u
 
 ## 实现原理
 
-1. **采样**：每秒调用一次 `GetIfTable2`，汇总所有 `OperStatus == Up` 的网卡（排除回环和隧道）的 `InOctets` / `OutOctets`，与上次采样做差后除以实际时间间隔，得到上/下行速率。
+1. **采样**：每秒调用一次 `GetIfTable2`，汇总所有 `OperStatus == Up` 的网卡（排除回环、隧道以及 NDIS 轻量过滤器伪网卡）的 `InOctets` / `OutOctets`，逐网卡与上次采样做差（计数器重置时跳过）后除以实际时间间隔，得到上/下行速率。
 2. **定位**：找到任务栏窗口 `Shell_TrayWnd` 及其子窗口 `TrayNotifyWnd`，把显示区域放在托盘区左侧并垂直居中；显示器 DPI 用于缩放字号与留白。
 3. **绘制**：测量文字尺寸后创建 32bpp DIB，用 GDI 以白色/黑色绘制两行文本；再按像素亮度计算 alpha 并重建为预乘 alpha 的 ARGB，交给 `UpdateLayeredWindow` 完成透明合成。
 4. **循环**：主循环每 1 秒执行一次上述流程，同时抽空处理窗口消息（`WM_CLOSE` 直接 `ExitProcess`）。
