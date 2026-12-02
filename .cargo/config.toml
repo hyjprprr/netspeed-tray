@@ -1,0 +1,7 @@
+# 本机未安装 MSVC Build Tools，使用随 Rust 附带的 GNU 工具链 + 自包含链接
+# （rust-lld 会自动被使用，无需额外安装 MinGW）
+[build]
+target = "x86_64-pc-windows-gnu"
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]
