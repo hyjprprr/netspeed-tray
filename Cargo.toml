@@ -2,6 +2,7 @@
 name = "netspeed-tray"
 version = "0.1.1"
 edition = "2021"
+repository = "https://github.com/hyjprprr/netspeed-tray"
 
 [dependencies]
 windows-sys = { version = "0.59", features = [
