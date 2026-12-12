@@ -21,6 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ExitProcess};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -32,6 +33,45 @@ const RUN_VALUE_NAME: &str = "NetSpeedTray";
 
 /// 字号（逻辑像素，96 DPI 下）。
 const FONT_PX: f64 = 12.0;
+
+/// 水球直径（逻辑像素，96 DPI 下）与球/文字间距。
+const BALL_DIAMETER_PX: f64 = 28.0;
+const BALL_GAP_PX: f64 = 6.0;
+/// 每秒重绘帧数（波浪动画），对应约 33ms 一帧。
+const FRAME_MS: u64 = 33;
+/// 采样间隔（毫秒）。
+const SAMPLE_MS: u64 = 1000;
+/// 主题检测间隔（毫秒）。
+const THEME_MS: u64 = 30_000;
+
+/// 水体颜色 (R, G, B)，按占用率分档、按主题区分。
+/// 低占用天蓝（正常）、中占用橘橙（注意）、高占用红（告警）。
+/// 浅色主题使用加深色值以在浅色任务栏上保持清晰。
+const WATER_LOW_DARK: (u32, u32, u32) = (56, 189, 248); // 天蓝 sky-400
+const WATER_MID_DARK: (u32, u32, u32) = (249, 115, 22); // 橘橙 orange-500
+const WATER_HIGH_DARK: (u32, u32, u32) = (248, 113, 113); // 红 red-400
+const WATER_LOW_LIGHT: (u32, u32, u32) = (2, 132, 199); // 深天蓝 sky-600
+const WATER_MID_LIGHT: (u32, u32, u32) = (234, 88, 12); // 深橘橙 orange-600
+const WATER_HIGH_LIGHT: (u32, u32, u32) = (220, 38, 38); // 深红 red-600
+
+/// 按占用率与主题选择水体颜色。阈值 50% / 80% 阶梯切换。
+fn water_color(mem: u32, light: bool) -> (u32, u32, u32) {
+    if light {
+        if mem < 50 {
+            WATER_LOW_LIGHT
+        } else if mem < 80 {
+            WATER_MID_LIGHT
+        } else {
+            WATER_HIGH_LIGHT
+        }
+    } else if mem < 50 {
+        WATER_LOW_DARK
+    } else if mem < 80 {
+        WATER_MID_DARK
+    } else {
+        WATER_HIGH_DARK
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -191,6 +231,17 @@ fn fmt_speed(bytes_per_sec: f64) -> String {
     }
 }
 
+/// 读取物理内存占用率（0–100）。查询失败返回 None，调用方保留上次有效值。
+unsafe fn sample_memory_load() -> Option<u32> {
+    let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    if GlobalMemoryStatusEx(&mut status) != 0 {
+        Some(status.dwMemoryLoad)
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 主题
 // ---------------------------------------------------------------------------
@@ -225,6 +276,12 @@ struct App {
     last_at: Instant,
     down: f64,
     up: f64,
+    /// 上次成功采样的内存占用率（0–100）。
+    mem: u32,
+    /// 波浪动画相位（弧度），每帧递增。
+    phase: f64,
+    /// 上次主题检测时间。
+    last_theme_at: Instant,
     ticks: u64,
     light: bool,
     visible: bool,
@@ -287,6 +344,9 @@ unsafe fn run(debug: bool) {
         last_at: Instant::now(),
         down: 0.0,
         up: 0.0,
+        mem: 0,
+        phase: 0.0,
+        last_theme_at: Instant::now(),
         ticks: 0,
         light: false,
         visible: false,
@@ -295,7 +355,7 @@ unsafe fn run(debug: bool) {
 
     loop {
         app.tick();
-        std::thread::sleep(Duration::from_millis(1000));
+        std::thread::sleep(Duration::from_millis(FRAME_MS));
     }
 }
 
@@ -383,36 +443,50 @@ impl App {
     unsafe fn tick(&mut self) {
         self.pump();
         let now = Instant::now();
-        let dt = now.duration_since(self.last_at).as_secs_f64().max(0.1);
-        self.last_at = now;
 
-        let samples = sample_octets();
-        if self.ticks > 0 {
-            let mut in_delta = 0u64;
-            let mut out_delta = 0u64;
-            for &(idx, in_bytes, out_bytes) in &samples {
-                if let Some(&(last_in, last_out)) = self.last.get(&idx) {
-                    // 新出现的网卡或计数器重置时忽略本次增量，避免虚假尖峰
-                    if in_bytes >= last_in {
-                        in_delta = in_delta.saturating_add(in_bytes - last_in);
-                    }
-                    if out_bytes >= last_out {
-                        out_delta = out_delta.saturating_add(out_bytes - last_out);
+        // 主题检测：每 30 秒一次（独立于采样门控）。首次立即检测。
+        if self.last_theme_at.elapsed() >= Duration::from_millis(THEME_MS) || self.ticks == 0 {
+            self.light = is_light_theme();
+            self.last_theme_at = now;
+        }
+
+        // 采样门控：网速与内存占用每秒一次，重绘与波浪动画仍按帧进行。
+        if now.duration_since(self.last_at) >= Duration::from_millis(SAMPLE_MS) || self.ticks == 0 {
+            let dt = now.duration_since(self.last_at).as_secs_f64().max(0.1);
+            self.last_at = now;
+
+            let samples = sample_octets();
+            if self.ticks > 0 {
+                let mut in_delta = 0u64;
+                let mut out_delta = 0u64;
+                for &(idx, in_bytes, out_bytes) in &samples {
+                    if let Some(&(last_in, last_out)) = self.last.get(&idx) {
+                        // 新出现的网卡或计数器重置时忽略本次增量，避免虚假尖峰
+                        if in_bytes >= last_in {
+                            in_delta = in_delta.saturating_add(in_bytes - last_in);
+                        }
+                        if out_bytes >= last_out {
+                            out_delta = out_delta.saturating_add(out_bytes - last_out);
+                        }
                     }
                 }
+                self.down = in_delta as f64 / dt;
+                self.up = out_delta as f64 / dt;
             }
-            self.down = in_delta as f64 / dt;
-            self.up = out_delta as f64 / dt;
-        }
-        self.last = samples
-            .into_iter()
-            .map(|(idx, in_bytes, out_bytes)| (idx, (in_bytes, out_bytes)))
-            .collect();
-        self.ticks += 1;
+            self.last = samples
+                .into_iter()
+                .map(|(idx, in_bytes, out_bytes)| (idx, (in_bytes, out_bytes)))
+                .collect();
 
-        if self.ticks % 30 == 1 {
-            self.light = is_light_theme();
+            // 内存占用采样；失败时保留上次有效值。
+            if let Some(mem) = sample_memory_load() {
+                self.mem = mem;
+            }
         }
+
+        // 波浪相位每帧递增，约 30fps 下每秒推进约 3.2 弧度。
+        self.phase = (self.phase + 0.105) % std::f64::consts::TAU;
+        self.ticks += 1;
 
         let tray = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
         if tray.is_null() {
@@ -473,19 +547,26 @@ impl App {
         let pad_y = (1.0 * scale).round().max(1.0) as i32;
         let gap = (line_h / 6).max(1);
 
-        let win_w = sz1.cx.max(sz2.cx) + pad_x * 2;
+        // 水球尺寸随 DPI 缩放，但不超过任务栏可用高度。
+        let ball_d = (BALL_DIAMETER_PX * scale).round() as i32;
+        let ball_gap = (BALL_GAP_PX * scale).round() as i32;
+
+        let text_w = sz1.cx.max(sz2.cx);
+        let win_w = text_w + ball_d + ball_gap + pad_x * 2;
         let mut win_h = line_h * 2 + gap + pad_y * 2;
         let tb_h = tb.bottom - tb.top;
         if win_h > tb_h - 2 {
             win_h = tb_h - 2;
         }
+        // 球高度以实际窗口高度与行高区较大值，避免被过矮的窗口裁切。
+        let ball_d = ball_d.min(win_h);
         let x = right - win_w;
         let mut y = tb.top + (tb_h - win_h) / 2;
         if y < tb.top {
             y = tb.top;
         }
 
-        self.paint(&w1, &w2, sz1, sz2, win_w, win_h, pad_x, pad_y, line_h, gap);
+        self.paint(&w1, &w2, sz1, sz2, win_w, win_h, pad_x, pad_y, line_h, gap, ball_d);
         SetWindowPos(
             self.hwnd,
             HWND_TOPMOST,
@@ -499,10 +580,12 @@ impl App {
 
         if self.debug {
             let msg = format!(
-                "tick={} down={:.2}KB/s up={:.2}KB/s tray=({},{},{},{}) dpi={} win=({},{} {}x{}) light={}",
+                "tick={} down={:.2}KB/s up={:.2}KB/s mem={}% phase={:.2} tray=({},{},{},{}) dpi={} win=({},{} {}x{}) ball={} light={}",
                 self.ticks,
                 self.down / 1024.0,
                 self.up / 1024.0,
+                self.mem,
+                self.phase,
                 tb.left,
                 tb.top,
                 tb.right,
@@ -512,6 +595,7 @@ impl App {
                 y,
                 win_w,
                 win_h,
+                ball_d,
                 self.light
             );
             append_debug_log(&msg);
@@ -531,6 +615,7 @@ impl App {
         pad_y: i32,
         line_h: i32,
         gap: i32,
+        ball_d: i32,
     ) {
         if w <= 0 || h <= 0 {
             return;
@@ -564,17 +649,26 @@ impl App {
         SelectObject(mem, old_font);
         GdiFlush();
 
-        // DIB 内存字节序为 BGRA，GDI 只写了 RGB；按亮度生成 alpha，重建为纯色文字
+        let count = (w * h) as usize;
+        let px = bits as *mut u32;
+
+        // 先绘制水球（左侧，直接写入彩色预乘 alpha 像素）。
+        let ball_right = pad_x + ball_d;
+        draw_ball(px, w, h, pad_x, ball_d, self.mem, self.phase, self.light);
+
+        // DIB 内存字节序为 BGRA，GDI 只写了 RGB；按亮度生成 alpha，重建为纯色文字。
+        // 球区（x < ball_right）已是最终彩色像素，跳过以免被灰度化。
         let (cr, cg, cb) = if self.light {
             (32u32, 32u32, 32u32)
         } else {
             (255u32, 255u32, 255u32)
         };
-        let count = (w * h) as usize;
-        let px = bits as *mut u32;
         let mut nonzero = 0u32;
         let mut maxa = 0u32;
         for i in 0..count {
+            if (i % w as usize) < ball_right.max(0) as usize {
+                continue;
+            }
             let v = *px.add(i);
             let b = v & 0xFF;
             let g = (v >> 8) & 0xFF;
@@ -629,6 +723,142 @@ impl App {
         DeleteObject(dib);
         DeleteDC(mem);
         ReleaseDC(null_mut(), screen);
+    }
+}
+
+/// 5x7 位图字体，索引 0–9 为数字，10 为 '%'。每行低 5 位表示一列像素。
+const FONT_5X7: [[u8; 7]; 11] = [
+    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E], // 0
+    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E], // 1
+    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F], // 2
+    [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E], // 3
+    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02], // 4
+    [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E], // 5
+    [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E], // 6
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08], // 7
+    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E], // 8
+    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C], // 9
+    [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13], // %
+];
+
+/// 球内百分比数字的缩放比例（分子/分母）。1 倍偏小、2 倍偏大，取 3/2。
+const BALL_DIGIT_SCALE_NUM: i32 = 3;
+const BALL_DIGIT_SCALE_DEN: i32 = 2;
+
+/// 在 DIB 像素缓冲左侧绘制内存水球：圆形描边、两层波浪水体与球心百分比。
+/// 像素格式与现有 paint 一致，为预乘 alpha 的 BGRA（u32 = A<<24|R<<16|G<<8|B）。
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_ball(
+    px: *mut u32,
+    w: i32,
+    h: i32,
+    ball_left: i32,
+    ball_d: i32,
+    mem: u32,
+    phase: f64,
+    light: bool,
+) {
+    if ball_d <= 4 {
+        return;
+    }
+    let cx = ball_left as f64 + ball_d as f64 / 2.0;
+    let cy = h as f64 / 2.0;
+    let r = ball_d as f64 / 2.0 - 0.5;
+
+    let (wr, wg, wb) = water_color(mem, light);
+    let (fr, fgn, fb) = if light { (32u32, 32u32, 32u32) } else { (255u32, 255u32, 255u32) };
+
+    // 水位（y 向下）：0% 在球底，100% 在球顶。
+    let top = cy + r - 2.0 * r * (mem as f64 / 100.0);
+    let amp1 = r * 0.10;
+    let amp2 = r * 0.07;
+    let k1 = std::f64::consts::TAU * 1.6 / ball_d as f64;
+    let k2 = k1 * 1.3;
+
+    let x0 = ball_left.max(0);
+    let x1 = (ball_left + ball_d).min(w);
+    for y in 0..h {
+        for x in x0..x1 {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > r + 0.5 {
+                continue;
+            }
+            // 圆形边缘 1px 抗锯齿。
+            let edge = if dist > r - 0.6 { (r + 0.5 - dist).clamp(0.0, 1.0) } else { 1.0 };
+            if edge <= 0.0 {
+                continue;
+            }
+
+            let (a_base, rr, gg, bb) = if dist >= r - 1.0 {
+                // 描边
+                (220.0 * edge, fr, fgn, fb)
+            } else {
+                let s1 = top + amp1 * (k1 * dx + phase).sin();
+                let s2 = top + amp2 * (k2 * dx + phase * 0.72 + 1.9).sin();
+                let yf = y as f64;
+                if yf >= s1 {
+                    (235.0 * edge, wr, wg, wb) // 主层 alpha ≈ 0.92
+                } else if yf >= s2 {
+                    (140.0 * edge, wr, wg, wb) // 次层 alpha ≈ 0.55
+                } else {
+                    (0.0, 0, 0, 0)
+                }
+            };
+            if a_base > 0.0 {
+                let av = a_base.round().min(255.0) as u32;
+                let pr = rr * av / 255;
+                let pg = gg * av / 255;
+                let pb = bb * av / 255;
+                *px.add((y * w + x) as usize) = (av << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        }
+    }
+
+    // 球心百分比数字（沿用文字前景色）。点阵按 BALL_DIGIT_SCALE_* 比例放大，
+    // 用最近邻采样；标签过长（如 100%）时自动降回 1 倍，避免超出球径。
+    let label = format!("{}%", mem);
+    let glyph_w: i32 = 5;
+    let glyph_h: i32 = 7;
+    let gap: i32 = 1;
+    let n = label.len() as i32;
+    let logical_w = n * (glyph_w + gap) - gap;
+    let (num, den) = if logical_w * BALL_DIGIT_SCALE_NUM / BALL_DIGIT_SCALE_DEN > ball_d - 6 {
+        (1, 1)
+    } else {
+        (BALL_DIGIT_SCALE_NUM, BALL_DIGIT_SCALE_DEN)
+    };
+    // 目标像素 p 对应原点阵坐标 p*den/num，最近邻取整。
+    let total_w = logical_w * num / den;
+    let total_h = glyph_h * num / den;
+    let sx = cx.round() as i32 - total_w / 2;
+    let sy = cy.round() as i32 - total_h / 2;
+    for py in 0..total_h {
+        let row = (py * den / num) as usize;
+        let y = sy + py;
+        if y < 0 || y >= h {
+            continue;
+        }
+        for (gi, c) in label.bytes().enumerate() {
+            let idx = match c {
+                b'0'..=b'9' => (c - b'0') as usize,
+                b'%' => 10,
+                _ => continue,
+            };
+            let glyph = &FONT_5X7[idx];
+            let base_x = sx + gi as i32 * (glyph_w + gap) * num / den;
+            for pcol in 0..(glyph_w * num / den) {
+                let col = (pcol * den / num) as usize;
+                if (glyph[row] >> (4 - col)) & 1 == 1 {
+                    let x = base_x + pcol;
+                    if x >= 0 && x < w {
+                        *px.add((y * w + x) as usize) =
+                            (255u32 << 24) | (fr << 16) | (fgn << 8) | fb;
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -1,23 +1,28 @@
 # NetSpeedTray
 
-常驻 Windows 任务栏的实时网速显示工具。一个约 12KB 的单文件可执行程序，用 Rust + Win32 API 实现，无任何运行时依赖。
+常驻 Windows 任务栏的实时网速与内存占用显示工具。一个约 300KB 的单文件可执行程序，用 Rust + Win32 API 实现，无任何运行时依赖。
 
 ```
-↓  1.24MB/s
-↑   86.5KB/s
+(◉ 62%) ↓  1.24MB/s
+        ↑   86.5KB/s
 ```
 
-两行文字紧贴在系统托盘区左侧，背景完全透明，不遮挡图标、不抢焦点、鼠标可穿透。
+网速文字左侧有一颗内存占用水球：球内两层波浪水体高度表示已用内存占比，球心显示百分比数字，并按占用率分档变色。整体紧贴在系统托盘区左侧，背景完全透明，不遮挡图标、不抢焦点、鼠标可穿透。
+
+## 下载
+
+从 [Releases](https://github.com/hyjprprr/netspeed-tray/releases) 下载最新的 `netspeed-tray.exe` 直接运行即可，无需安装、无运行时依赖。
 
 ## 特性
 
 - **任务栏内嵌显示**：自动定位到 `Shell_TrayWnd` 中的 `TrayNotifyWnd` 左侧，随任务栏移动、分辨率变化、DPI 缩放实时跟随。
+- **内存占用水球**：球内两层波浪水体表示已用物理内存占比，约 30fps 流动；球心显示占用率百分比。水体按占用率分三档阶梯变色：0–49% 天蓝、50–79% 橘橙、80–100% 红；深色与浅色主题各有一套颜色，浅色主题加深并带描边以保证清晰。内存占用与网速一样每秒采样一次，采样失败时保留上次值。
 - **全透明文字**：使用分层窗口（`WS_EX_LAYERED`）配合 `UpdateLayeredWindow` 逐像素 alpha 合成，只有文字本身可见。
 - **零打扰**：窗口带 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST`，不出现在 Alt+Tab，不抢焦点，鼠标穿透。
 - **智能隐藏**：
   - 任务栏自动隐藏时隐藏；
   - 前台全屏应用（游戏、视频播放器）运行时自动隐藏，回到桌面后恢复。
-- **主题适配**：每 30 秒读取 `SystemUsesLightTheme`，浅色主题用深灰字，深色主题用白字。
+- **主题适配**：每 30 秒读取 `SystemUsesLightTheme`，浅色主题用深灰字，深色主题用白字；水球配色同步切换。
 - **多显示器 / 高 DPI**：Per-Monitor V2 DPI 感知，字体按当前 DPI 重新创建。
 - **单实例**：通过命名互斥量 `Local\NetSpeedTray.SingleInstance` 保证只运行一个实例。
 - **开机自启**：写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`。
@@ -49,10 +54,10 @@ Release 配置已开启 `strip`、`lto = "fat"`、`opt-level = "z"`、`codegen-u
 
 ## 实现原理
 
-1. **采样**：每秒调用一次 `GetIfTable2`，汇总所有 `OperStatus == Up` 的网卡（排除回环、隧道以及 NDIS 轻量过滤器伪网卡）的 `InOctets` / `OutOctets`，逐网卡与上次采样做差（计数器重置时跳过）后除以实际时间间隔，得到上/下行速率。
-2. **定位**：找到任务栏窗口 `Shell_TrayWnd` 及其子窗口 `TrayNotifyWnd`，把显示区域放在托盘区左侧并垂直居中；显示器 DPI 用于缩放字号与留白。
-3. **绘制**：测量文字尺寸后创建 32bpp DIB，用 GDI 以白色/黑色绘制两行文本；再按像素亮度计算 alpha 并重建为预乘 alpha 的 ARGB，交给 `UpdateLayeredWindow` 完成透明合成。
-4. **循环**：主循环每 1 秒执行一次上述流程，同时抽空处理窗口消息（`WM_CLOSE` 直接 `ExitProcess`）。
+1. **采样**：每秒调用一次 `GetIfTable2`，汇总所有 `OperStatus == Up` 的网卡（排除回环、隧道以及 NDIS 轻量过滤器伪网卡）的 `InOctets` / `OutOctets`，逐网卡与上次采样做差（计数器重置时跳过）后除以实际时间间隔，得到上/下行速率；同时用 `GlobalMemoryStatusEx` 读取 `dwMemoryLoad` 作为内存占用率。
+2. **定位**：找到任务栏窗口 `Shell_TrayWnd` 及其子窗口 `TrayNotifyWnd`，把显示区域放在托盘区左侧并垂直居中；显示器 DPI 用于缩放字号、水球与留白。
+3. **绘制**：测量文字尺寸后创建 32bpp DIB，用 GDI 以白色绘制两行文本；在左侧球区直接写入彩色预乘 alpha 像素（圆形描边、两层波浪水体、球心百分比）；再按像素亮度把文字区重建为预乘 alpha 的 ARGB，交给 `UpdateLayeredWindow` 完成透明合成。球区与文字区按 x 坐标分区，互不干扰。
+4. **循环**：主循环约每 33ms 重绘一次以驱动波浪动画，采样每秒一次、主题检测每 30 秒一次，均按时间差门控；同时抽空处理窗口消息（`WM_CLOSE` 直接 `ExitProcess`）。
 
 ## 目录结构
 
@@ -73,6 +78,7 @@ netspeed-tray/
 - 仅支持 Windows（依赖 Win32 API）。
 - 速度单位为二进制 KiB/MiB，超过 1024KB/s 才切换为 MB/s。
 - 统计的是所有活动网卡的总量，不是单个网卡或进程的流量。
+- 水球显示的是整机物理内存占用率（`dwMemoryLoad`），不是单个进程的占用；无法做悬停提示（窗口鼠标穿透）。
 - 在任务栏被移动到屏幕左右两侧（垂直任务栏）时，布局未做专门适配。
 
 ## 许可
