@@ -19,10 +19,18 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{CreateMutexW, ExitProcess};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, ExitProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA,
+};
+use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -43,6 +51,21 @@ const FRAME_MS: u64 = 33;
 const SAMPLE_MS: u64 = 1000;
 /// 主题检测间隔（毫秒）。
 const THEME_MS: u64 = 30_000;
+
+// --- 内存清理门控 ---------------------------------------------------------
+/// 触发清理的内存占用率阈值（百分比）。
+const CLEANUP_TRIGGER_PCT: u32 = 85;
+/// 持续高压时两次尝试之间的冷却时间。
+const CLEANUP_COOLDOWN: Duration = Duration::from_millis(5 * 60 * 1000);
+/// 提交率上限：超过则修剪工作集无效，跳过清理。
+const COMMIT_LIMIT_PCT: f64 = 90.0;
+/// 可修剪候选工作集总量下限（字节）：低于此值收益过低，跳过清理。
+const MIN_TRIMMABLE_BYTES: u64 = 200 * 1024 * 1024;
+/// 判定"进程工作集总和远低于使用中内存"的比例：低于该比例视为差额主导。
+/// 进程工作集总和 / 使用中物理内存 < 该值 → 差额主要来自内核态/压缩。
+const WS_DOMINANCE_RATIO: f64 = 0.6;
+/// 单轮清理的总时间预算。
+const CLEANUP_BUDGET: Duration = Duration::from_millis(2000);
 
 /// 水体颜色 (R, G, B)，按占用率分档、按主题区分。
 /// 低占用天蓝（正常）、中占用橘橙（注意）、高占用红（告警）。
@@ -243,6 +266,260 @@ unsafe fn sample_memory_load() -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
+// 内存清理：快照诊断与门控
+// ---------------------------------------------------------------------------
+
+/// 单个进程的快照信息。
+#[derive(Clone)]
+struct ProcSnapshot {
+    pid: u32,
+    parent_pid: u32,
+    name: String,
+    session_id: u32,
+    working_set: usize,
+}
+
+/// 整机内存统计（一次 `GlobalMemoryStatusEx` 采样）。
+#[derive(Clone, Copy)]
+struct MemStats {
+    load: u32,
+    in_use: u64,
+    commit_total: u64,
+    commit_limit: u64,
+}
+
+/// 读取整机内存统计；失败返回 None。
+unsafe fn sample_mem_stats() -> Option<MemStats> {
+    let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    if GlobalMemoryStatusEx(&mut status) == 0 {
+        return None;
+    }
+    let in_use = status.ullTotalPhys.saturating_sub(status.ullAvailPhys);
+    let commit_total = status
+        .ullTotalPageFile
+        .saturating_sub(status.ullAvailPageFile);
+    Some(MemStats {
+        load: status.dwMemoryLoad,
+        in_use,
+        commit_total,
+        commit_limit: status.ullTotalPageFile,
+    })
+}
+
+// x64 下用编译期断言锁定关键字段偏移，防止 windows-sys 版本变动导致解析错位。
+// 偏移值与底层实测布局一致：UniqueProcessId@80 / SessionId@100 /
+// WorkingSetSize@144 / PagefileUsage@184。
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId) == 80);
+    assert!(std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, SessionId) == 100);
+    assert!(std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, WorkingSetSize) == 144);
+};
+
+/// 采集进程内存快照（零句柄，`NtQuerySystemInformation` class 5）。
+/// 缓冲区按需增长，最多重试 4 次；任何失败返回 None，由调用方跳过本次清理。
+unsafe fn snapshot_processes() -> Option<Vec<ProcSnapshot>> {
+    const STATUS_SUCCESS: NTSTATUS = 0;
+    let mut size: u32 = 256 * 1024;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut result: Option<Vec<ProcSnapshot>> = None;
+
+    for _ in 0..5 {
+        buf.resize(size as usize, 0);
+        let mut used: u32 = 0;
+        let status = NtQuerySystemInformation(
+            SystemProcessInformation,
+            buf.as_mut_ptr() as *mut c_void,
+            size,
+            &mut used,
+        );
+        if status == STATUS_SUCCESS {
+            // 返回的实际长度可能大于或小于请求值，取较小者作为遍历上界。
+            let bound = (used as usize).min(buf.len());
+            result = Some(parse_process_snapshot(buf.as_ptr(), bound));
+            break;
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            // 缓冲区不足：按内核回报长度增长，至少翻倍。
+            let next = used.max(size.saturating_mul(2));
+            if next <= size {
+                break;
+            }
+            size = next.min(64 * 1024 * 1024);
+            continue;
+        }
+        break;
+    }
+    result
+}
+
+/// 遍历 `SYSTEM_PROCESS_INFORMATION` 单向链表，解析为快照列表。
+unsafe fn parse_process_snapshot(base: *const u8, bound: usize) -> Vec<ProcSnapshot> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    // 结构体对齐要求 8 字节；base 来自 Vec<u8> 不保证，用逐字节复制规避未对齐引用。
+    while offset + size_of::<SYSTEM_PROCESS_INFORMATION>() <= bound {
+        let mut info: SYSTEM_PROCESS_INFORMATION = std::mem::zeroed();
+        std::ptr::copy_nonoverlapping(
+            base.add(offset),
+            &mut info as *mut SYSTEM_PROCESS_INFORMATION as *mut u8,
+            size_of::<SYSTEM_PROCESS_INFORMATION>(),
+        );
+
+        let pid = info.UniqueProcessId as u32;
+        let name_len = (info.ImageName.Length / 2) as usize;
+        let name = if !info.ImageName.Buffer.is_null() && name_len > 0 {
+            let slice = std::slice::from_raw_parts(info.ImageName.Buffer, name_len);
+            String::from_utf16_lossy(slice)
+        } else {
+            String::new()
+        };
+        out.push(ProcSnapshot {
+            pid,
+            parent_pid: info.Reserved2 as u32,
+            name,
+            session_id: info.SessionId,
+            working_set: info.WorkingSetSize,
+        });
+
+        let step = info.NextEntryOffset as usize;
+        if step == 0 {
+            break;
+        }
+        offset = offset.saturating_add(step);
+    }
+    out
+}
+
+/// 门控判定结果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Gate {
+    /// 差额主导：进程工作集总和远低于使用中内存，修剪进程无效。
+    DiffDominated,
+    /// 提交率过高：修剪工作集不降低提交量。
+    CommitTooHigh,
+    /// 候选收益过低。
+    LowYield,
+    /// 通过门控，可以修剪。
+    Proceed,
+}
+
+impl Gate {
+    fn label(self) -> &'static str {
+        match self {
+            Gate::DiffDominated => "diff_dominated",
+            Gate::CommitTooHigh => "commit_too_high",
+            Gate::LowYield => "low_yield",
+            Gate::Proceed => "proceed",
+        }
+    }
+}
+
+/// 计算提交率（百分比），提交上限为 0 时视为 0。
+fn commit_pct(mem: &MemStats) -> f64 {
+    if mem.commit_limit == 0 {
+        0.0
+    } else {
+        mem.commit_total as f64 * 100.0 / mem.commit_limit as f64
+    }
+}
+
+/// 永不修剪的系统关键进程名（小写，不含 .exe）。
+const PROTECTED_NAMES: &[&str] = &[
+    "system",
+    "registry",
+    "smss",
+    "csrss",
+    "wininit",
+    "winlogon",
+    "services",
+    "lsass",
+    "lsm",
+    "svchost",
+    "dwm",
+    "fontdrvhost",
+    "sihost",
+    "shellapplication",
+    "startmenuexperiencehost",
+    "searchhost",
+    "searchindexer",
+    "msmpeng",
+    "securityhealthservice",
+    "audiodg",
+    "vmmem",
+    "vmmemwsl",
+];
+
+/// 进程名是否属于虚拟机/沙箱宿主（按子串匹配）。
+fn is_vm_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["vmware", "virtualbox", "qemu", "vbox", "wsl", "hyper-v"].iter()
+        .any(|k| lower.contains(k))
+}
+
+/// 进程是否受保护（系统关键进程、虚拟机、PID 0/4、无名的系统条目）。
+fn is_protected(p: &ProcSnapshot) -> bool {
+    if p.pid == 0 || p.pid == 4 || p.name.is_empty() {
+        return true;
+    }
+    let lower = p.name.trim_end_matches(".exe").to_ascii_lowercase();
+    PROTECTED_NAMES.iter().any(|n| *n == lower) || is_vm_name(&lower)
+}
+
+/// 给定前台进程 PID，沿父链收集所有受保护的 PID（含自身）。
+fn protected_pid_chain(procs: &[ProcSnapshot], fg_pid: u32) -> std::collections::HashSet<u32> {
+    let mut set = std::collections::HashSet::new();
+    let mut cur = fg_pid;
+    // 最多回溯 16 层，防止异常父链造成死循环。
+    for _ in 0..16 {
+        if cur == 0 || set.contains(&cur) {
+            break;
+        }
+        set.insert(cur);
+        let parent = procs
+            .iter()
+            .find(|p| p.pid == cur)
+            .map(|p| p.parent_pid)
+            .unwrap_or(0);
+        if parent == cur || parent == 0 {
+            break;
+        }
+        cur = parent;
+    }
+    set
+}
+
+/// 从快照中查当前进程所在会话 ID；查不到返回 0（表示仅同会话为零的条目）。
+fn session_of(procs: &[ProcSnapshot], pid: u32) -> u32 {
+    procs
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.session_id)
+        .unwrap_or(0)
+}
+
+/// 根据诊断摘要做门控判定。
+fn judge(mem: &MemStats, proc_ws_total: u64, trimmable: u64) -> Gate {
+    // 提交率过高：修剪工作集不降低 Commit。
+    if commit_pct(mem) >= COMMIT_LIMIT_PCT {
+        return Gate::CommitTooHigh;
+    }
+    // 差额主导：进程工作集总和远低于使用中内存，差额主要来自内核态/压缩。
+    if mem.in_use > 0 {
+        let ratio = proc_ws_total as f64 / mem.in_use as f64;
+        if ratio < WS_DOMINANCE_RATIO {
+            return Gate::DiffDominated;
+        }
+    }
+    // 候选收益过低。
+    if trimmable < MIN_TRIMMABLE_BYTES {
+        return Gate::LowYield;
+    }
+    Gate::Proceed
+}
+
+// ---------------------------------------------------------------------------
 // 主题
 // ---------------------------------------------------------------------------
 
@@ -282,6 +559,12 @@ struct App {
     phase: f64,
     /// 上次主题检测时间。
     last_theme_at: Instant,
+    /// 是否已进入高压状态（占用率 >= 阈值）。跌破阈值时清除。
+    high_pressure: bool,
+    /// 上次清理尝试的时刻，用于 5 分钟冷却。
+    last_cleanup_at: Option<Instant>,
+    /// 上次诊断的门控结论标签（仅用于日志上下文）。
+    last_gate: &'static str,
     ticks: u64,
     light: bool,
     visible: bool,
@@ -347,6 +630,9 @@ unsafe fn run(debug: bool) {
         mem: 0,
         phase: 0.0,
         last_theme_at: Instant::now(),
+        high_pressure: false,
+        last_cleanup_at: None,
+        last_gate: "none",
         ticks: 0,
         light: false,
         visible: false,
@@ -401,6 +687,165 @@ impl App {
             face.as_ptr(),
         );
         self.font_dpi = dpi;
+    }
+
+    /// 在每秒采样分支后调用。实现 85% 触发、5 分钟冷却、跌破重置的状态机，
+    /// 触发时先诊断再决定是否修剪。全程静默，结果仅写 debug 日志。
+    unsafe fn maybe_cleanup(&mut self) {
+        // 跌破阈值：重置高压标记与冷却，使下次越线立即触发。
+        if self.mem < CLEANUP_TRIGGER_PCT {
+            if self.high_pressure {
+                if self.debug {
+                    append_debug_log("cleanup: load dropped below threshold, reset");
+                }
+            }
+            self.high_pressure = false;
+            self.last_cleanup_at = None;
+            self.last_gate = "none";
+            return;
+        }
+
+        // 越线首次：记录高压起点并立即尝试。
+        if !self.high_pressure {
+            self.high_pressure = true;
+        }
+
+        // 冷却判断：持续高压时距上次尝试不足冷却期则跳过。
+        if let Some(last) = self.last_cleanup_at {
+            if last.elapsed() < CLEANUP_COOLDOWN {
+                return;
+            }
+        }
+        self.last_cleanup_at = Some(Instant::now());
+
+        // 诊断：整机统计 + 进程快照。任一失败则跳过本次，保留状态不动。
+        let Some(mem) = sample_mem_stats() else {
+            if self.debug {
+                append_debug_log("cleanup: skip, memory stats failed");
+            }
+            self.last_gate = "stats_failed";
+            return;
+        };
+        let Some(procs) = snapshot_processes() else {
+            if self.debug {
+                append_debug_log("cleanup: skip, process snapshot failed");
+            }
+            self.last_gate = "snapshot_failed";
+            return;
+        };
+
+        // 前台进程 PID 及其父链，先算出用于保护。
+        let fg_hwnd = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        if !fg_hwnd.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+        }
+        let self_pid = GetCurrentProcessId();
+        let self_sid = session_of(&procs, self_pid);
+        let protected_pids = protected_pid_chain(&procs, fg_pid);
+
+        // 候选筛选：排除受保护进程、前台父链、自身、跨会话进程。
+        let mut candidates: Vec<&ProcSnapshot> = procs
+            .iter()
+            .filter(|p| {
+                !is_protected(p)
+                    && p.pid != self_pid
+                    && !protected_pids.contains(&p.pid)
+                    && p.session_id == self_sid
+            })
+            .collect();
+
+        let proc_ws_total: u64 = procs.iter().map(|p| p.working_set as u64).sum();
+        let trimmable: u64 = candidates.iter().map(|p| p.working_set as u64).sum();
+        let gate = judge(&mem, proc_ws_total, trimmable);
+        self.last_gate = gate.label();
+
+        if self.debug {
+            append_debug_log(&format!(
+                "cleanup: load={}% in_use={}MB proc_ws={}MB commit={:.1}% candidates={} trimmable={}MB gate={}",
+                mem.load,
+                mem.in_use / 1024 / 1024,
+                proc_ws_total / 1024 / 1024,
+                commit_pct(&mem),
+                candidates.len(),
+                trimmable / 1024 / 1024,
+                gate.label()
+            ));
+        }
+
+        if gate != Gate::Proceed {
+            // 门槛未过：一条日志说明跳过原因，不修剪任何进程。
+            if self.debug {
+                append_debug_log(&format!(
+                    "cleanup: skipped by gate={}, no process trimmed",
+                    gate.label()
+                ));
+            }
+            return;
+        }
+
+        // 执行修剪：按工作集从大到小，总时间预算封顶，单个失败跳过。
+        candidates.sort_by(|a, b| b.working_set.cmp(&a.working_set));
+        let started = Instant::now();
+        let mut trimmed = 0usize;
+        let mut failed = 0usize;
+        let mut freed: u64 = 0;
+        for p in &candidates {
+            if started.elapsed() >= CLEANUP_BUDGET {
+                if self.debug {
+                    append_debug_log("cleanup: budget reached, stop trimming");
+                }
+                break;
+            }
+            let before = p.working_set;
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+                0,
+                p.pid,
+            );
+            if handle.is_null() {
+                failed += 1;
+                continue;
+            }
+            let ok = K32EmptyWorkingSet(handle) != 0;
+            CloseHandle(handle);
+            if ok {
+                trimmed += 1;
+                freed = freed.saturating_add(before as u64);
+                if self.debug {
+                    append_debug_log(&format!(
+                        "cleanup: trimmed pid={} name={} ws_before={}MB",
+                        p.pid,
+                        p.name,
+                        before / 1024 / 1024
+                    ));
+                }
+            } else {
+                failed += 1;
+                if self.debug {
+                    append_debug_log(&format!(
+                        "cleanup: trim failed pid={} name={} err={}",
+                        p.pid,
+                        p.name,
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+        }
+
+        // 修剪后重新采样一次整机占用，记录前后对比。
+        let after = sample_mem_stats().map(|m| m.load).unwrap_or(mem.load);
+        if self.debug {
+            append_debug_log(&format!(
+                "cleanup: done trimmed={} failed={} ws_targeted={}MB load_before={}% load_after={}% elapsed={}ms",
+                trimmed,
+                failed,
+                freed / 1024 / 1024,
+                mem.load,
+                after,
+                started.elapsed().as_millis()
+            ));
+        }
     }
 
     unsafe fn should_hide(&self, tray: HWND, tb: &RECT) -> bool {
@@ -482,6 +927,9 @@ impl App {
             if let Some(mem) = sample_memory_load() {
                 self.mem = mem;
             }
+
+            // 内存清理：诊断门控与受保护修剪（仅高压触发，静默）。
+            self.maybe_cleanup();
         }
 
         // 波浪相位每帧递增，约 30fps 下每秒推进约 3.2 弧度。
@@ -895,5 +1343,79 @@ fn append_debug_log(msg: &str) {
         .open(path)
     {
         let _ = writeln!(f, "{}", msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(load: u32, in_use: u64, commit_total: u64, commit_limit: u64) -> MemStats {
+        MemStats {
+            load,
+            in_use,
+            commit_total,
+            commit_limit,
+        }
+    }
+
+    #[test]
+    fn commit_rate_is_computed_from_pagefile_fields() {
+        let m = stats(85, 15 * 1024 * 1024 * 1024, 90, 100);
+        assert!((commit_pct(&m) - 90.0).abs() < 0.01);
+        let zero = stats(0, 0, 0, 0);
+        assert_eq!(commit_pct(&zero), 0.0);
+    }
+
+    #[test]
+    fn gate_skips_when_commit_too_high() {
+        // 提交率 95%，即便其他条件满足也应跳过。
+        let m = stats(90, 1000, 95, 100);
+        assert_eq!(judge(&m, 1000, MIN_TRIMMABLE_BYTES), Gate::CommitTooHigh);
+    }
+
+    #[test]
+    fn gate_skips_when_difference_dominated() {
+        // 提交率正常，但进程工作集总和远低于使用中内存。
+        let m = stats(88, 1000, 50, 100);
+        assert_eq!(
+            judge(&m, 100, MIN_TRIMMABLE_BYTES),
+            Gate::DiffDominated
+        );
+    }
+
+    #[test]
+    fn gate_skips_when_yield_too_low() {
+        // 提交率正常，进程工作集占使用中比例足够，但候选可修剪量低于下限。
+        let m = stats(86, 1000, 50, 100);
+        assert_eq!(judge(&m, 900, MIN_TRIMMABLE_BYTES - 1), Gate::LowYield);
+    }
+
+    #[test]
+    fn gate_proceeds_when_all_conditions_pass() {
+        let m = stats(87, 1000, 50, 100);
+        assert_eq!(judge(&m, 900, MIN_TRIMMABLE_BYTES), Gate::Proceed);
+    }
+
+    #[test]
+    fn protected_names_match_system_processes() {
+        for name in ["svchost.exe", "MsMpEng.exe", "dwm", "vmmemWSL"] {
+            let p = ProcSnapshot {
+                pid: 123,
+                parent_pid: 4,
+                name: name.into(),
+                session_id: 1,
+                working_set: 1024,
+            };
+            assert!(is_protected(&p), "{} should be protected", name);
+        }
+        let normal = ProcSnapshot {
+            pid: 999,
+            parent_pid: 4,
+            name: "chrome.exe".into(),
+            session_id: 1,
+            working_set: 1024,
+        };
+        assert!(!is_protected(&normal));
     }
 }
